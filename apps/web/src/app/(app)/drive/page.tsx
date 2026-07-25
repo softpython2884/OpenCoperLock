@@ -315,6 +315,13 @@ export default function EspacesPage() {
     setAnchorKey(null);
   }, [currentFolderId, activeSpaceId]);
 
+  // Clicking the "Mes Espaces" nav item while already on /drive should pop back to the spaces list.
+  useEffect(() => {
+    const back = () => leaveSpace();
+    window.addEventListener('ocl:drive-home', back);
+    return () => window.removeEventListener('ocl:drive-home', back);
+  }, []);
+
   async function enterSpace(space: PublicFolder) {
     setError(null);
     setActiveSpaceId(space.id);
@@ -1955,8 +1962,9 @@ export default function EspacesPage() {
       {movePicker && activeSpace && (
         <FolderPicker
           folders={allFolders}
-          rootId={activeSpace.id}
-          rootName={activeSpace.name}
+          spaces={allFolders
+            .filter((f) => f.parentId === null && !f.isZeroKnowledge && f.isPublic === activeSpace.isPublic)
+            .map((f) => ({ id: f.id, name: f.name }))}
           excludeIds={movePicker.exclude}
           currentId={movePicker.currentId}
           count={movePicker.items.length}

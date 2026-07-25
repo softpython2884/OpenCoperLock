@@ -58,6 +58,13 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     return (
       <Link
         href={href}
+        onClick={() => {
+          // Re-clicking "Mes Espaces" while already in /drive pops back to the spaces list
+          // (the URL doesn't change, so the drive page listens for this instead).
+          if (href === '/drive' && pathname === '/drive') {
+            window.dispatchEvent(new Event('ocl:drive-home'));
+          }
+        }}
         className={`flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition ${
           active ? 'bg-accent-soft text-violet-300' : 'text-zinc-400 hover:bg-white/5 hover:text-zinc-100'
         }`}

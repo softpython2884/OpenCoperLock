@@ -4,11 +4,14 @@
  * Renders a PDF to <canvas> using pdf.js. Unlike an <iframe>, this works on mobile browsers
  * (which have no built-in inline PDF viewer for frames) and sidesteps CSP entirely — nothing
  * is framed, the worker is bundled same-origin. Falls back via `onFail` if anything throws.
+ *
+ * Given a `url`, pdf.js fetches only the byte ranges it needs (the API supports Range), so the
+ * first page shows without downloading the whole document. A `blob` (ZK files) is used as-is.
  */
 import { useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 
-export function PdfCanvas({ blob, onFail }: { blob: Blob; onFail?: () => void }) {
+export function PdfCanvas({ blob, url, onFail }: { blob?: Blob; url?: string; onFail?: () => void }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(true);
 
@@ -25,9 +28,11 @@ export function PdfCanvas({ blob, onFail }: { blob: Blob; onFail?: () => void })
           import.meta.url,
         ).toString();
 
-        const buf = await blob.arrayBuffer();
+        const source = url
+          ? { url, withCredentials: true, disableAutoFetch: true, rangeChunkSize: 256 * 1024 }
+          : { data: await blob!.arrayBuffer() };
         if (cancelled) return;
-        const doc = await pdfjs.getDocument({ data: buf }).promise;
+        const doc = await pdfjs.getDocument(source).promise;
         destroy = () => {
           void doc.destroy();
         };
@@ -72,7 +77,7 @@ export function PdfCanvas({ blob, onFail }: { blob: Blob; onFail?: () => void })
       cancelled = true;
       destroy();
     };
-  }, [blob, onFail]);
+  }, [blob, url, onFail]);
 
   return (
     <div className="h-full w-full overflow-auto">

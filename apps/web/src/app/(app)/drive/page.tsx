@@ -52,6 +52,7 @@ import {
   Check,
   X,
   Users,
+  Loader2,
 } from 'lucide-react';
 import { zip as fzip, unzip as funzip } from 'fflate';
 import type { PublicFile, PublicFolder } from '@opencoperlock/shared/client';
@@ -71,6 +72,7 @@ import {
   randomSalt,
 } from '@/lib/zk';
 import { fileVisual, previewKind } from '@/lib/fileType';
+import { isRasterImage, thumbUrl, viewerPreviewUrl } from '@/lib/media';
 import { signalDownload } from '@/lib/downloadFx';
 import { FileViewer, type ViewerSource } from '@/components/FileViewer';
 import { confirm, prompt, choose, toast } from '@/components/ui/overlays';
@@ -279,9 +281,16 @@ export default function EspacesPage() {
     return res.folders;
   }, []);
 
+  // Each listing request gets a sequence number; a response that arrives after a newer request was
+  // made is dropped, so a slow answer for the previous folder can never overwrite the current one.
+  const listSeq = useRef(0);
+  const [listLoading, setListLoading] = useState(false);
   const loadItems = useCallback(async (folderId: string, zk: boolean, key: CryptoKey | null) => {
+    const seq = ++listSeq.current;
+    const stale = () => seq !== listSeq.current;
     if (zk) {
       const res = await api.get<{ files: ZkFile[] }>(`/zk/files?folderId=${folderId}`);
+      if (stale()) return;
       const withNames = key
         ? await Promise.all(
             res.files.map(async (f) => ({
@@ -290,13 +299,16 @@ export default function EspacesPage() {
             })),
           )
         : res.files;
+      if (stale()) return;
       setZkFiles(withNames);
       setFiles([]);
     } else {
       const res = await api.get<{ files: PublicFile[] }>(`/files?folderId=${folderId}`);
+      if (stale()) return;
       setFiles(res.files);
       setZkFiles([]);
     }
+    setListLoading(false);
   }, []);
 
   useEffect(() => {
@@ -306,7 +318,14 @@ export default function EspacesPage() {
   useEffect(() => {
     if (!activeSpaceId || !currentFolderId) return;
     if (isZk && !vaultKey) return; // wait for passphrase
-    void loadItems(currentFolderId, isZk, vaultKey).catch((e) => setError(String(e)));
+    // Never show the previous folder's files while the new listing is on its way.
+    setFiles([]);
+    setZkFiles([]);
+    setListLoading(true);
+    void loadItems(currentFolderId, isZk, vaultKey).catch((e) => {
+      setError(String(e));
+      setListLoading(false);
+    });
   }, [activeSpaceId, currentFolderId, isZk, vaultKey, loadItems]);
 
   // Clear selection whenever the visible folder changes.
@@ -672,6 +691,7 @@ export default function EspacesPage() {
       mime: f.mimeType,
       sizeBytes: f.sizeBytes,
       url: api.url(`/files/${f.id}/download`),
+      previewUrl: viewerPreviewUrl(api.url(`/files/${f.id}/thumb`), f),
       onSave: async (text: string) => {
         const form = new FormData();
         form.append('file', new File([text], f.name, { type: f.mimeType || 'text/plain' }));
@@ -1815,6 +1835,12 @@ export default function EspacesPage() {
             <Lock size={16} /> {t('drive.unlock')}
           </button>
         </Empty>
+      ) : entries.length === 0 && listLoading ? (
+        <div className="grid min-h-[55vh] place-items-center text-sm text-zinc-500">
+          <span className="flex items-center gap-2">
+            <Loader2 size={16} className="animate-spin" /> {t('drive.loadingFolder')}
+          </span>
+        </div>
       ) : entries.length === 0 ? (
         <div className="min-h-[55vh]" onContextMenu={(ev) => !needPass && openCtx(ev, backgroundMenuItems())}>
           <Empty icon={Upload} title={t('drive.emptyFolderTitle')} hint={t('drive.emptyFolderHint')} />
@@ -1990,6 +2016,7 @@ function Thumb({ src, fallback }: { src: string; fallback: React.ReactNode }) {
       src={src}
       alt=""
       loading="lazy"
+      decoding="async"
       onError={() => setErr(true)}
       className="h-16 w-16 rounded-lg object-cover ring-1 ring-white/10"
     />
@@ -2001,7 +2028,11 @@ function cardIcon(e: Entry, isZk: boolean) {
   if (e.kind === 'zk') return <Lock size={30} className="text-violet-300" />;
   const v = fileVisual(e.file.name, e.file.mimeType);
   const icon = <v.Icon size={30} className={v.color} />;
-  // Image files get a real thumbnail (server-decrypted / plaintext for public); others the icon.
+  // Image files get a real thumbnail: a ~20 KB cached WebP made by the server (SVG/GIF are drawn
+  // from the original, small or animated); other files get their type icon.
+  if (isRasterImage(e.file)) {
+    return <Thumb src={thumbUrl(api.url(`/files/${e.file.id}/thumb`), e.file)} fallback={icon} />;
+  }
   if (previewKind(e.file.name, e.file.mimeType) === 'image') {
     return <Thumb src={api.url(`/files/${e.file.id}/download?preview=1`)} fallback={icon} />;
   }

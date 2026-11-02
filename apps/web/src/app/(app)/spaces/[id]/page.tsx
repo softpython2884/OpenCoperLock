@@ -47,6 +47,7 @@ import { ContextMenu } from '@/components/drive/ContextMenu';
 import { CrossCopyPicker, type CopyDest } from '@/components/drive/CrossCopyPicker';
 import type { MenuItem } from '@/components/ui/Menu';
 import { confirm, choose, prompt, toast } from '@/components/ui/overlays';
+import { isRasterImage, thumbUrl, viewerPreviewUrl } from '@/lib/media';
 
 export default function SpacePage() {
   const { t } = useT();
@@ -82,11 +83,18 @@ export default function SpacePage() {
     setFolders(res.folders);
   }, [spaceId]);
 
+  // Sequence-numbered so a late answer for the folder we just left can't overwrite this one.
+  const listSeq = useRef(0);
   const loadFiles = useCallback(async () => {
+    const seq = ++listSeq.current;
     const q = cwd ? `?folderId=${encodeURIComponent(cwd)}` : '';
     const res = await api.get<{ files: PublicFile[] }>(`/spaces/${spaceId}/files${q}`);
-    setFiles(res.files);
+    if (seq === listSeq.current) setFiles(res.files);
   }, [spaceId, cwd]);
+  // Don't keep showing the previous folder's files while the new folder loads.
+  useEffect(() => {
+    setFiles([]);
+  }, [cwd]);
 
   useEffect(() => {
     void Promise.all([loadSpace(), loadFolders()])
@@ -162,6 +170,7 @@ export default function SpacePage() {
       mime: f.mimeType,
       sizeBytes: f.sizeBytes,
       url: api.url(`/spaces/${spaceId}/files/${f.id}/download`),
+      previewUrl: viewerPreviewUrl(api.url(`/spaces/${spaceId}/files/${f.id}/thumb`), f),
       ...(canWrite
         ? {
             onSave: async (text: string) => {
@@ -540,7 +549,11 @@ export default function SpacePage() {
           {files.map((f) => (
             <div key={f.id} className="row" onContextMenu={(ev) => openCtx(ev, fileMenu(f))}>
               <button className="flex min-w-0 items-center gap-3 text-left" onClick={() => openFile(f)} title={t('space.openFile')}>
-                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-accent-soft text-violet-300"><FileIcon size={16} /></span>
+                {isRasterImage(f) ? (
+                  <RowThumb src={thumbUrl(api.url(`/spaces/${spaceId}/files/${f.id}/thumb`), f)} />
+                ) : (
+                  <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-accent-soft text-violet-300"><FileIcon size={16} /></span>
+                )}
                 <div className="min-w-0">
                   <p className="truncate font-medium text-zinc-100">{f.name}</p>
                   <p className="text-xs text-zinc-500">{formatBytes(f.sizeBytes)}</p>
@@ -573,5 +586,28 @@ export default function SpacePage() {
         </div>
       )}
     </div>
+  );
+}
+
+/** Small cached WebP for an image row; falls back to the generic file icon if there's none. */
+function RowThumb({ src }: { src: string }) {
+  const [err, setErr] = useState(false);
+  if (err) {
+    return (
+      <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-accent-soft text-violet-300">
+        <FileIcon size={16} />
+      </span>
+    );
+  }
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={src}
+      alt=""
+      loading="lazy"
+      decoding="async"
+      onError={() => setErr(true)}
+      className="h-9 w-9 shrink-0 rounded-lg object-cover ring-1 ring-white/10"
+    />
   );
 }

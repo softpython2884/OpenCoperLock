@@ -195,9 +195,9 @@ function Preview({ token, entry, code }: { token: string; entry: ShareEntry; cod
     case 'pdf':
       return <iframe src={url} title={entry.name} className="h-[70vh] w-full rounded-lg border border-white/10 bg-white" />;
     case 'audio':
-      return <audio src={url} controls className="w-full" />;
+      return <audio src={url} controls preload="metadata" className="w-full" />;
     case 'video':
-      return <video src={url} controls className="max-h-[60vh] w-full rounded-lg" />;
+      return <video src={url} controls playsInline preload="metadata" className="max-h-[60vh] w-full rounded-lg" />;
     case 'text':
       return text !== null ? (
         <pre className="max-h-[60vh] overflow-auto rounded-lg border border-white/10 bg-ink-900 p-3 text-xs text-zinc-300">{text}</pre>

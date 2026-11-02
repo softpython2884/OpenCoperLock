@@ -253,6 +253,38 @@ Put both processes behind your proxy exactly as in the Docker section above (web
 :3000, API on :4000), terminating TLS there. Set `WEB_HOST=127.0.0.1` in the environment
 if you want the web process to bind only to localhost behind the proxy.
 
+## Performance tuning (media streaming)
+
+OpenCoperLock streams files with HTTP byte ranges (videos and music start at once and can be
+seeked), serves small cached thumbnails, and compresses API responses itself. Two proxy settings
+make the biggest difference on an existing install — the guided installer now sets both for you.
+
+**1. Don't buffer API responses.** Otherwise nginx spools a large video to a temp file before
+the browser gets it. In the `location /api/ { ... }` block:
+
+```nginx
+proxy_request_buffering off;
+proxy_buffering off;
+proxy_read_timeout 3600s;
+```
+
+**2. Enable HTTP/2.** Browsers open only ~6 HTTP/1.1 connections per host, so a folder full of
+images used to queue everything (even the next folder listing) behind them. With HTTP/2 they all
+share one connection. On the `listen 443` lines certbot wrote:
+
+```nginx
+listen 443 ssl http2;
+listen [::]:443 ssl http2 ipv6only=on;
+```
+
+(On nginx 1.25.1+ you can write `http2 on;` once in the `server { }` block instead; the old form
+still works there, with a deprecation warning.) Then `sudo nginx -t && sudo systemctl reload nginx`.
+
+**Thumbnail cache.** Generated thumbnails live in `THUMB_CACHE_PATH` (default: a `thumbs` folder
+next to `STORAGE_PATH`). They are encrypted like their source, swept by the maintenance job, and
+safe to delete at any time — they are rebuilt on demand. Include the folder in backups only if you
+want to avoid regenerating them after a restore.
+
 ## Locked out? Reset the admin password
 
 If you mistyped the admin email or password during setup (or forgot it), reset it from the

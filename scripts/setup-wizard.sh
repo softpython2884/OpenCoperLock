@@ -515,6 +515,9 @@ server {
     location /api/ {
         proxy_pass http://127.0.0.1:${API_PORT}/;
         proxy_request_buffering off;
+        # Stream file bytes straight through (video/music start at once, no temp-file spooling).
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -545,6 +548,19 @@ if $SETUP_TLS; then
   DOMS=(-d "$WEB_DOMAIN"); [[ "$TOPO" == 1 ]] && DOMS+=(-d "$API_DOMAIN")
   if $SUDO certbot --nginx --non-interactive --agree-tos -m "$CERTBOT_EMAIL" "${DOMS[@]}" --redirect; then
     ok "HTTPS enabled and auto-renewal scheduled by certbot"
+    # HTTP/2: many requests share one connection (thumbnails, media ranges, API calls) instead of
+    # HTTP/1.1's ~6 per host, which made image-heavy folders queue up. certbot writes
+    # "listen 443 ssl"; add http2 (supported since nginx 1.9.5; newer versions only warn).
+    if ! $SUDO grep -q 'http2' "$NGINX_CONF"; then
+      $SUDO cp "$NGINX_CONF" "$NGINX_CONF.bak-h2"
+      $SUDO sed -i -E 's/(listen [^;]*443 ssl)([^;]*);/\1 http2\2;/' "$NGINX_CONF"
+      if $SUDO nginx -t >/dev/null 2>&1; then
+        $SUDO systemctl reload nginx && ok "HTTP/2 enabled"
+      else
+        $SUDO mv "$NGINX_CONF.bak-h2" "$NGINX_CONF"
+        warn "Could not enable HTTP/2 automatically (kept HTTP/1.1)"
+      fi
+    fi
   else
     warn "certbot failed (DNS not pointed yet?). Re-run later:  sudo certbot --nginx ${DOMS[*]}"
   fi

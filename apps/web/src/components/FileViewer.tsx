@@ -1,27 +1,33 @@
 'use client';
 
 /**
- * Full-screen, in-app preview for a single file. Fetches the bytes once (credentialed, so it
- * works for private files), builds an object URL and renders by category: images, PDF, audio,
- * video and text are shown inline; anything else (Office docs, archives, …) falls back to a
- * download button. Works for both server-side files (fetched by URL) and Zero-Knowledge files
- * (whose decrypted Blob is passed in directly).
+ * Full-screen, in-app preview for a single file. Server files are STREAMED straight from their URL
+ * (the API supports byte ranges): a video or song starts within a second and can be seeked, an image
+ * is shown from a light on-screen rendition, and a PDF loads page by page — nothing has to download
+ * in full first. Zero-Knowledge files arrive as an already-decrypted Blob and are shown from it.
+ * Anything without an inline preview (Office docs, archives, ...) falls back to a download button.
  */
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Download, Loader2, X } from 'lucide-react';
+import { Download, Loader2, X, Maximize2 } from 'lucide-react';
 import { fileVisual, isEditableText, previewKind } from '@/lib/fileType';
+import { withQuery } from '@/lib/media';
 import { PdfCanvas } from '@/components/PdfCanvas';
 import { TextDocument } from '@/components/TextDocument';
 import { useT } from '@/lib/i18n';
 import { formatBytes } from '@opencoperlock/shared/client';
 
+/** Inline text is capped to keep the DOM light; bigger files are fetched with a byte range. */
+const TEXT_LIMIT = 2_000_000;
+
 export interface ViewerSource {
   name: string;
   mime?: string;
   sizeBytes: number;
-  /** Server file: a credentialed URL to fetch. */
+  /** Server file: a credentialed URL (attachment download; `inline=1` is added for viewing). */
   url?: string;
+  /** Optional light on-screen rendition for big images (the "Original" button loads `url`). */
+  previewUrl?: string;
   /** Already-decrypted bytes (Zero-Knowledge files). */
   blob?: Blob;
   /** Optional explicit download handler (e.g. ZK decrypt-and-save). */
@@ -33,11 +39,15 @@ export interface ViewerSource {
 export function FileViewer({ source, onClose }: { source: ViewerSource; onClose: () => void }) {
   const { t } = useT();
   const kind = previewKind(source.name, source.mime);
+  const streamed = !source.blob && !!source.url && kind !== 'text' && kind !== 'none';
+  const inlineUrl = source.url ? withQuery(source.url, 'inline=1') : undefined;
+
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [dataBlob, setDataBlob] = useState<Blob | null>(null);
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(kind !== 'none');
+  const [loading, setLoading] = useState(kind !== 'none' && (!streamed || kind === 'image'));
+  const [original, setOriginal] = useState(!source.previewUrl);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
@@ -45,23 +55,32 @@ export function FileViewer({ source, onClose }: { source: ViewerSource; onClose:
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  // Only Blob sources and text need fetching here; streamed media is loaded by the element itself.
   useEffect(() => {
-    if (kind === 'none') return;
+    if (kind === 'none' || streamed) return;
     let url: string | null = null;
     let cancelled = false;
     (async () => {
       try {
-        const blob = source.blob ?? (await fetchBlob(source.url!));
+        let blob = source.blob;
+        if (!blob) {
+          const big = source.sizeBytes > TEXT_LIMIT;
+          const res = await fetch(source.url!, {
+            credentials: 'include',
+            headers: big ? { Range: `bytes=0-${TEXT_LIMIT - 1}` } : undefined,
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          blob = await res.blob();
+        }
         if (cancelled) return;
         setDataBlob(blob);
         if (kind === 'text') {
-          // Cap inline text rendering to keep the DOM light.
-          setText(await blob.slice(0, 2_000_000).text());
+          setText(await blob.slice(0, TEXT_LIMIT).text());
         } else if (kind === 'image' || kind === 'video' || kind === 'audio') {
           url = URL.createObjectURL(blob);
           setObjectUrl(url);
         }
-        // PDFs are rendered from the Blob by <PdfCanvas> (no object URL / iframe).
+        // PDFs are rendered from the Blob by <PdfCanvas>.
       } catch {
         if (!cancelled) setError(t('viewer.unavailable'));
       } finally {
@@ -73,9 +92,12 @@ export function FileViewer({ source, onClose }: { source: ViewerSource; onClose:
       if (url) URL.revokeObjectURL(url);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [source.url, source.blob, kind]);
+  }, [source.url, source.blob, kind, streamed]);
 
   const visual = fileVisual(source.name, source.mime);
+  const mediaSrc = streamed ? inlineUrl! : objectUrl;
+  const imageSrc = streamed && !original && source.previewUrl ? source.previewUrl : mediaSrc;
+  const mediaFailed = () => setError(t('viewer.unsupportedMedia'));
 
   return createPortal(
     <div className="fixed inset-0 z-[90] flex flex-col bg-black/80 backdrop-blur-sm" onMouseDown={onClose}>
@@ -96,6 +118,18 @@ export function FileViewer({ source, onClose }: { source: ViewerSource; onClose:
           </div>
         </div>
         <div className="flex items-center gap-2">
+          {kind === 'image' && streamed && !original && !error && (
+            <button
+              className="btn-ghost"
+              title={t('viewer.originalHint')}
+              onClick={() => {
+                setLoading(true);
+                setOriginal(true);
+              }}
+            >
+              <Maximize2 size={16} /> {t('viewer.original')}
+            </button>
+          )}
           <DownloadButton source={source} />
           <button
             className="rounded-lg p-2 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
@@ -109,33 +143,62 @@ export function FileViewer({ source, onClose }: { source: ViewerSource; onClose:
 
       {/* Body */}
       <div
-        className="flex flex-1 items-center justify-center overflow-auto p-4"
+        className="relative flex flex-1 items-center justify-center overflow-auto p-4"
         onMouseDown={(e) => e.stopPropagation()}
       >
-        {loading ? (
-          <Loader2 className="animate-spin text-zinc-500" size={28} />
-        ) : error ? (
+        {error ? (
           <Fallback visual={visual} message={error} source={source} />
-        ) : kind === 'image' && objectUrl ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img src={objectUrl} alt={source.name} className="max-h-full max-w-full rounded-lg object-contain" />
-        ) : kind === 'pdf' && dataBlob ? (
+        ) : kind === 'image' && imageSrc ? (
+          <>
+            {loading && <Loader2 className="absolute animate-spin text-zinc-500" size={28} />}
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              key={imageSrc}
+              src={imageSrc}
+              alt={source.name}
+              decoding="async"
+              onLoad={() => setLoading(false)}
+              onError={() => {
+                // The light preview failed (unusual format): fall back to the original once.
+                if (!original) {
+                  setOriginal(true);
+                } else {
+                  setLoading(false);
+                  mediaFailed();
+                }
+              }}
+              className={`max-h-full max-w-full rounded-lg object-contain transition-opacity ${loading ? 'opacity-0' : 'opacity-100'}`}
+            />
+          </>
+        ) : loading ? (
+          <Loader2 className="animate-spin text-zinc-500" size={28} />
+        ) : kind === 'pdf' && (streamed || dataBlob) ? (
           <div className="h-full w-full self-stretch">
             <PdfCanvas
-              blob={dataBlob}
+              url={streamed ? inlineUrl : undefined}
+              blob={streamed ? undefined : dataBlob ?? undefined}
               onFail={() => setError(t('viewer.pdfUnavailable'))}
             />
           </div>
-        ) : kind === 'video' && objectUrl ? (
-          <video src={objectUrl} controls autoPlay className="max-h-full max-w-full rounded-lg" />
-        ) : kind === 'audio' && objectUrl ? (
-          <audio src={objectUrl} controls autoPlay className="w-full max-w-lg" />
+        ) : kind === 'video' && mediaSrc ? (
+          <video
+            src={mediaSrc}
+            controls
+            autoPlay
+            playsInline
+            preload="metadata"
+            onError={mediaFailed}
+            className="max-h-full max-w-full rounded-lg"
+          />
+        ) : kind === 'audio' && mediaSrc ? (
+          <audio src={mediaSrc} controls autoPlay preload="metadata" onError={mediaFailed} className="w-full max-w-lg" />
         ) : kind === 'text' && text !== null ? (
           <TextDocument
             name={source.name}
             mime={source.mime}
             initialText={text}
-            editable={!!source.onSave && isEditableText(source.name, source.mime)}
+            // A file bigger than what we loaded must not be saved back truncated.
+            editable={!!source.onSave && isEditableText(source.name, source.mime) && source.sizeBytes <= TEXT_LIMIT}
             onSave={source.onSave}
           />
         ) : (
@@ -182,10 +245,4 @@ function DownloadButton({ source, primary }: { source: ViewerSource; primary?: b
       <Download size={16} /> {t('common.download')}
     </a>
   );
-}
-
-async function fetchBlob(url: string): Promise<Blob> {
-  const res = await fetch(url, { credentials: 'include' });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.blob();
 }

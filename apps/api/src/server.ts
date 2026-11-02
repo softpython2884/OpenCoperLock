@@ -82,7 +82,12 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
 
   // Everything browser-facing is wrapped so CORS applies only here (not to WebDAV).
   await app.register(async (web) => {
-    await web.register(cors, { origin: ctx.env.APP_URL, credentials: true });
+    await web.register(cors, {
+      origin: ctx.env.APP_URL,
+      credentials: true,
+      // Let the browser (pdf.js, media) see range headers when the API is on another origin.
+      exposedHeaders: ['Accept-Ranges', 'Content-Range', 'Content-Length', 'ETag'],
+    });
     // gzip/brotli for API responses (folder listings shrink 5-10x). File-serving routes opt out via
     // MEDIA_ROUTE (media is already compressed, and compression would break byte ranges).
     await web.register(compress, {

@@ -5,7 +5,7 @@ import { parseOr400 } from '../lib/validate.js';
 import { FileTooLargeError, InfectedFileError } from '../services/ingest.js';
 import { storeUserFile, QuotaExhaustedError } from '../services/upload.js';
 import { sendStoredFile, startsAtBeginning } from '../services/stream.js';
-import { sendThumbnail } from '../services/thumbs.js';
+import { parseThumbSize, sendThumbnail } from '../services/thumbs.js';
 import { MEDIA_ROUTE } from '../lib/media-route.js';
 import { hardDeleteFile, trashFile } from '../services/trash.js';
 import { pruneVersions, snapshotVersion } from '../services/versioning.js';
@@ -118,14 +118,14 @@ export const fileRoutes: FastifyPluginAsync = async (app) => {
     return sendStoredFile(app.ctx, req, reply, file, { disposition: asInline ? 'inline' : 'attachment' });
   });
 
-  // GET /files/:id/thumb — small cached WebP for image tiles (415 when not an image).
+  // GET /files/:id/thumb — small cached WebP for image tiles (?s=1600: on-screen preview) (415 when not an image).
   app.get('/:id/thumb', MEDIA_ROUTE, async (req, reply) => {
     const { id } = req.params as { id: string };
     const file = await prisma.fileObject.findFirst({
       where: { id, ownerId: req.user!.id, spaceId: null, deletedAt: null },
     });
     if (!file) return reply.code(404).send({ error: 'File not found' });
-    return sendThumbnail(app.ctx, req, reply, file);
+    return sendThumbnail(app.ctx, req, reply, file, parseThumbSize((req.query as { s?: string }).s));
   });
 
   // PATCH /files/:id — rename and/or move a SERVER-mode file.

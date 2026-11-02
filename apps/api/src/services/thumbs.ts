@@ -20,8 +20,11 @@ import type { AppContext } from '../context.js';
 import { decryptServerFile } from './download.js';
 import { fileEtag, type StreamableFile } from './stream.js';
 
-export const THUMB_PX = 320;
-const QUALITY = 72;
+/** 320 px = grid tile; 1600 px = on-screen preview in the viewer (instead of a multi-MB original). */
+export const THUMB_SIZES = [320, 1600] as const;
+export type ThumbSize = (typeof THUMB_SIZES)[number];
+export const THUMB_PX: ThumbSize = 320;
+const QUALITY: Record<ThumbSize, number> = { 320: 72, 1600: 80 };
 /** Don't decode absurdly large sources just for a tile (falls back to the icon). */
 const MAX_SOURCE_BYTES = 64 * 1024 * 1024;
 const THUMB_MIME = /^image\/(jpeg|pjpeg|png|webp|gif|avif|tiff|heic|heif)$/i;
@@ -56,11 +59,15 @@ export function thumbCacheDir(ctx: AppContext): string {
   return resolve(ctx.env.THUMB_CACHE_PATH ?? join(dirname(resolve(ctx.env.STORAGE_PATH)), 'thumbs'));
 }
 
-/** Cache file for one (file, content version). The version part changes when the bytes change. */
-function cachePath(ctx: AppContext, file: ThumbSource): string | null {
+export function parseThumbSize(v: unknown): ThumbSize {
+  return Number(v) === 1600 ? 1600 : 320;
+}
+
+/** Cache file for one (file, content version, size). The version part changes with the bytes. */
+function cachePath(ctx: AppContext, file: ThumbSource, px: ThumbSize): string | null {
   if (!/^[a-z0-9]+$/i.test(file.id)) return null; // ids are cuids; refuse anything path-like
   const ver = fileEtag(file).replace(/"/g, '');
-  return join(thumbCacheDir(ctx), file.id.slice(0, 2), `${file.id}-${ver}`);
+  return join(thumbCacheDir(ctx), file.id.slice(0, 2), `${file.id}-${ver}-${px}`);
 }
 
 function encryptWith(dek: Buffer, data: Buffer): Buffer {
@@ -91,11 +98,11 @@ async function readSource(ctx: AppContext, file: ThumbSource): Promise<Buffer> {
   return Buffer.concat(parts);
 }
 
-async function render(source: Buffer): Promise<Buffer> {
+async function render(source: Buffer, px: ThumbSize): Promise<Buffer> {
   return sharp(source, { failOn: 'none', limitInputPixels: 120_000_000, animated: false })
     .rotate() // honour EXIF orientation (phone photos)
-    .resize(THUMB_PX, THUMB_PX, { fit: 'inside', withoutEnlargement: true })
-    .webp({ quality: QUALITY, effort: 4 })
+    .resize(px, px, { fit: 'inside', withoutEnlargement: true })
+    .webp({ quality: QUALITY[px], effort: 4 })
     .toBuffer();
 }
 
@@ -103,10 +110,14 @@ async function render(source: Buffer): Promise<Buffer> {
  * Return the WebP thumbnail for an image file, generating and caching it on first request.
  * `null` = not an image we can thumbnail (unsupported format, too big, corrupt): show the icon.
  */
-export async function getThumbnail(ctx: AppContext, file: ThumbSource): Promise<Buffer | null> {
+export async function getThumbnail(
+  ctx: AppContext,
+  file: ThumbSource,
+  px: ThumbSize = THUMB_PX,
+): Promise<Buffer | null> {
   if (file.encMode === 'ZK' || !isThumbable(file.name, file.mimeType)) return null;
   if (Number(file.sizeBytes) > MAX_SOURCE_BYTES || Number(file.sizeBytes) === 0) return null;
-  const path = cachePath(ctx, file);
+  const path = cachePath(ctx, file, px);
   if (!path) return null;
   const isPlain = file.encMode === 'PUBLIC';
   const dek = isPlain ? null : file.wrappedKey ? unwrapKey(file.wrappedKey, ctx.env.masterKey) : null;
@@ -127,7 +138,7 @@ export async function getThumbnail(ctx: AppContext, file: ThumbSource): Promise<
   const job = withSlot(async () => {
     let out: Buffer | null = null;
     try {
-      out = await render(await readSource(ctx, file));
+      out = await render(await readSource(ctx, file), px);
     } catch {
       out = null;
     }
@@ -166,7 +177,7 @@ export async function sweepThumbnails(ctx: AppContext): Promise<number> {
       continue;
     }
     const entries = names
-      .map((n) => ({ n, m: /^([a-z0-9]+)-([A-Za-z0-9_-]+)$/i.exec(n) }))
+      .map((n) => ({ n, m: /^([a-z0-9]+)-(.+)-(\d+)$/i.exec(n) }))
       .filter((e) => e.m || e.n.endsWith('.tmp'));
     const ids = [...new Set(entries.filter((e) => e.m).map((e) => e.m![1]!))];
     const rows = ids.length
@@ -177,7 +188,8 @@ export async function sweepThumbnails(ctx: AppContext): Promise<number> {
       : [];
     const current = new Map(rows.map((r) => [r.id, fileEtag(r).replace(/"/g, '')]));
     for (const e of entries) {
-      const stale = !e.m || current.get(e.m[1]!) !== e.m[2];
+      const stale =
+        !e.m || current.get(e.m[1]!) !== e.m[2] || !THUMB_SIZES.includes(Number(e.m[3]) as ThumbSize);
       if (!stale) continue;
       await rm(join(root, shard, e.n), { force: true }).catch(() => undefined);
       removed += 1;
@@ -193,13 +205,15 @@ export async function sendThumbnail(
   req: import('fastify').FastifyRequest,
   reply: import('fastify').FastifyReply,
   file: ThumbSource,
+  px: ThumbSize = THUMB_PX,
 ) {
-  const etag = `"t${THUMB_PX}-${fileEtag(file).replace(/"/g, '')}"`;
+  const etag = `"t${px}-${fileEtag(file).replace(/"/g, '')}"`;
   const cache = 'private, max-age=31536000, immutable';
+  reply.header('Cross-Origin-Resource-Policy', 'same-site'); // see sendStoredFile
   if (req.headers['if-none-match'] === etag) {
     return reply.code(304).header('ETag', etag).header('Cache-Control', cache).send();
   }
-  const buf = await getThumbnail(ctx, file);
+  const buf = await getThumbnail(ctx, file, px);
   if (!buf) {
     return reply.code(415).header('Cache-Control', 'private, max-age=600').send({ error: 'No thumbnail' });
   }

@@ -1244,6 +1244,12 @@ runIf('API integration', () => {
       });
       expect(t3.statusCode).toBe(304);
 
+      // The on-screen preview size for the viewer.
+      const big = await app.inject({ method: 'GET', url: `/files/${id}/thumb?s=1600`, headers: { cookie: auth.cookie } });
+      const bm = await sharp(Buffer.from(big.rawPayload)).metadata();
+      expect([bm.width, bm.height]).toEqual([1600, 800]);
+      expect(big.headers.etag).not.toBe(t.headers.etag);
+
       // Non-images get 415 so the UI shows the file-type icon.
       const txt = await uploadFile(app, '/files', auth, 'notes.txt', Buffer.from('hello'));
       const nt = await app.inject({ method: 'GET', url: `/files/${txt.json().file.id}/thumb`, headers: { cookie: auth.cookie } });

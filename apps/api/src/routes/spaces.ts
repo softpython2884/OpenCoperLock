@@ -39,7 +39,7 @@ import {
 } from '../services/spaces.js';
 import { storeUserFile, QuotaExhaustedError } from '../services/upload.js';
 import { sendStoredFile, startsAtBeginning } from '../services/stream.js';
-import { sendThumbnail } from '../services/thumbs.js';
+import { parseThumbSize, sendThumbnail } from '../services/thumbs.js';
 import { MEDIA_ROUTE } from '../lib/media-route.js';
 import { FileTooLargeError, InfectedFileError } from '../services/ingest.js';
 
@@ -412,7 +412,7 @@ export const spaceRoutes: FastifyPluginAsync = async (app) => {
     return sendStoredFile(app.ctx, req, reply, file, { disposition: asInline ? 'inline' : 'attachment' });
   });
 
-  // GET /spaces/:id/files/:fileId/thumb — small cached WebP for image tiles (any member).
+  // GET /spaces/:id/files/:fileId/thumb — small cached WebP for image tiles (?s=1600: on-screen preview) (any member).
   app.get('/:id/files/:fileId/thumb', MEDIA_ROUTE, async (req, reply) => {
     const acc = await access(req, reply);
     if (!acc) return;
@@ -421,7 +421,7 @@ export const spaceRoutes: FastifyPluginAsync = async (app) => {
       where: { id: fileId, spaceId: acc.space.id, deletedAt: null },
     });
     if (!file) return reply.code(404).send({ error: 'File not found' });
-    return sendThumbnail(app.ctx, req, reply, file);
+    return sendThumbnail(app.ctx, req, reply, file, parseThumbSize((req.query as { s?: string }).s));
   });
 
   // PATCH /spaces/:id/files/:fileId — rename and/or move within the space (editor+).

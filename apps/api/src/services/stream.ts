@@ -168,6 +168,10 @@ export function sendStoredFile(
 
   reply
     .header('Accept-Ranges', 'bytes')
+    // Helmet's default (same-origin) would block <video>/<img> when the web app and the API live on
+    // different origins of the same site (api.example.com, or :3000/:4000 in dev). same-site still
+    // stops OTHER websites from embedding a user's private files.
+    .header('Cross-Origin-Resource-Policy', 'same-site')
     .header('ETag', etag)
     .header('Cache-Control', opts.cacheControl ?? 'private, no-cache')
     .header('Content-Type', file.mimeType || 'application/octet-stream')

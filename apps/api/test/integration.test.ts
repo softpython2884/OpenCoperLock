@@ -1138,4 +1138,136 @@ runIf('API integration', () => {
       expect(Number(fixed.usedBytes)).toBe(100);
     });
   });
+
+  describe('media streaming & thumbnails (performance)', () => {
+    it('serves byte ranges of an encrypted file (206), exact bytes, ETag/304, 416', async () => {
+      await createUser({ email: 'stream@test.local', password: 'correct-horse-battery' });
+      const auth = await login(app, 'stream@test.local', 'correct-horse-battery');
+      const data = Buffer.alloc(100_000);
+      for (let i = 0; i < data.length; i += 1) data[i] = (i * 31 + 7) % 251;
+      const up = await uploadFile(app, '/files', auth, 'clip.mp4', data);
+      const id = up.json().file.id;
+
+      const part = await app.inject({
+        method: 'GET',
+        url: `/files/${id}/download?inline=1`,
+        headers: { cookie: auth.cookie, range: 'bytes=1000-1999' },
+      });
+      expect(part.statusCode).toBe(206);
+      expect(part.headers['content-range']).toBe('bytes 1000-1999/100000');
+      expect(part.headers['accept-ranges']).toBe('bytes');
+      expect(String(part.headers['content-disposition'])).toMatch(/^inline;/);
+      expect(Buffer.from(part.rawPayload).equals(data.subarray(1000, 2000))).toBe(true);
+
+      const tail = await app.inject({
+        method: 'GET',
+        url: `/files/${id}/download`,
+        headers: { cookie: auth.cookie, range: 'bytes=-37' },
+      });
+      expect(tail.statusCode).toBe(206);
+      expect(Buffer.from(tail.rawPayload).equals(data.subarray(100_000 - 37))).toBe(true);
+
+      const bad = await app.inject({
+        method: 'GET',
+        url: `/files/${id}/download`,
+        headers: { cookie: auth.cookie, range: 'bytes=100000-' },
+      });
+      expect(bad.statusCode).toBe(416);
+
+      const full = await app.inject({ method: 'GET', url: `/files/${id}/download`, headers: { cookie: auth.cookie } });
+      expect(full.statusCode).toBe(200);
+      expect(Buffer.from(full.rawPayload).equals(data)).toBe(true);
+      const etag = String(full.headers.etag);
+      expect(etag).toMatch(/^".+"$/);
+
+      const again = await app.inject({
+        method: 'GET',
+        url: `/files/${id}/download`,
+        headers: { cookie: auth.cookie, 'if-none-match': etag },
+      });
+      expect(again.statusCode).toBe(304);
+    });
+
+    it('audits a download once, not on every seek', async () => {
+      const user = await createUser({ email: 'seek@test.local', password: 'correct-horse-battery' });
+      const auth = await login(app, 'seek@test.local', 'correct-horse-battery');
+      const up = await uploadFile(app, '/files', auth, 'movie.mp4', Buffer.alloc(50_000, 9));
+      const id = up.json().file.id;
+      const count = () => prisma.auditLog.count({ where: { actorId: user.id, action: 'file.download' } });
+      const before = await count();
+      await app.inject({ method: 'GET', url: `/files/${id}/download`, headers: { cookie: auth.cookie, range: 'bytes=0-' } });
+      for (const r of ['bytes=20000-', 'bytes=40000-49999', 'bytes=-100']) {
+        await app.inject({ method: 'GET', url: `/files/${id}/download`, headers: { cookie: auth.cookie, range: r } });
+      }
+      expect((await count()) - before).toBe(1);
+    });
+
+    it('makes a small WebP thumbnail, caches it ENCRYPTED, and revalidates with 304', async () => {
+      const sharp = (await import('sharp')).default;
+      await createUser({ email: 'thumb@test.local', password: 'correct-horse-battery' });
+      const auth = await login(app, 'thumb@test.local', 'correct-horse-battery');
+      const png = await sharp({
+        create: { width: 2000, height: 1000, channels: 3, background: { r: 200, g: 40, b: 90 } },
+      })
+        .png()
+        .toBuffer();
+      const up = await uploadFile(app, '/files', auth, 'photo.png', png);
+      const id = up.json().file.id;
+
+      const t = await app.inject({ method: 'GET', url: `/files/${id}/thumb`, headers: { cookie: auth.cookie } });
+      expect(t.statusCode).toBe(200);
+      expect(t.headers['content-type']).toBe('image/webp');
+      expect(String(t.headers['cache-control'])).toContain('immutable');
+      const meta = await sharp(Buffer.from(t.rawPayload)).metadata();
+      expect(meta.format).toBe('webp');
+      expect(meta.width).toBe(320);
+      expect(meta.height).toBe(160);
+      expect(t.rawPayload.length).toBeLessThan(png.length);
+
+      // The on-disk cache entry must not be a readable image (encrypted with the file's key).
+      const { readdir, readFile } = await import('node:fs/promises');
+      const { join } = await import('node:path');
+      const { thumbCacheDir } = await import('../src/services/thumbs.js');
+      const dir = join(thumbCacheDir(app.ctx), id.slice(0, 2));
+      const entry = (await readdir(dir)).find((n) => n.startsWith(id));
+      expect(entry).toBeTruthy();
+      const raw = await readFile(join(dir, entry!));
+      expect(raw.subarray(0, 4).toString('latin1')).not.toBe('RIFF');
+
+      // Second hit is served from cache; a revalidation is a cheap 304.
+      const t2 = await app.inject({ method: 'GET', url: `/files/${id}/thumb`, headers: { cookie: auth.cookie } });
+      expect(Buffer.from(t2.rawPayload).equals(Buffer.from(t.rawPayload))).toBe(true);
+      const t3 = await app.inject({
+        method: 'GET',
+        url: `/files/${id}/thumb`,
+        headers: { cookie: auth.cookie, 'if-none-match': String(t.headers.etag) },
+      });
+      expect(t3.statusCode).toBe(304);
+
+      // Non-images get 415 so the UI shows the file-type icon.
+      const txt = await uploadFile(app, '/files', auth, 'notes.txt', Buffer.from('hello'));
+      const nt = await app.inject({ method: 'GET', url: `/files/${txt.json().file.id}/thumb`, headers: { cookie: auth.cookie } });
+      expect(nt.statusCode).toBe(415);
+    });
+
+    it('compresses JSON listings but never file bytes', async () => {
+      await createUser({ email: 'gz@test.local', password: 'correct-horse-battery' });
+      const auth = await login(app, 'gz@test.local', 'correct-horse-battery');
+      const up = await uploadFile(app, '/files', auth, 'big.txt', Buffer.alloc(20_000, 'a'));
+      for (let i = 0; i < 30; i += 1) await uploadFile(app, '/files', auth, `n${i}-${'x'.repeat(40)}.txt`, Buffer.from('z'));
+      const list = await app.inject({
+        method: 'GET',
+        url: '/files',
+        headers: { cookie: auth.cookie, 'accept-encoding': 'br, gzip' },
+      });
+      expect(['br', 'gzip']).toContain(list.headers['content-encoding']);
+      const dl = await app.inject({
+        method: 'GET',
+        url: `/files/${up.json().file.id}/download`,
+        headers: { cookie: auth.cookie, 'accept-encoding': 'br, gzip' },
+      });
+      expect(dl.headers['content-encoding']).toBeUndefined();
+      expect(Number(dl.headers['content-length'])).toBe(20_000);
+    });
+  });
 });

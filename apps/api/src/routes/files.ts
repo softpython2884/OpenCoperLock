@@ -4,7 +4,9 @@ import { prisma } from '../db.js';
 import { parseOr400 } from '../lib/validate.js';
 import { FileTooLargeError, InfectedFileError } from '../services/ingest.js';
 import { storeUserFile, QuotaExhaustedError } from '../services/upload.js';
-import { decryptServerFile } from '../services/download.js';
+import { sendStoredFile, startsAtBeginning } from '../services/stream.js';
+import { sendThumbnail } from '../services/thumbs.js';
+import { MEDIA_ROUTE } from '../lib/media-route.js';
 import { hardDeleteFile, trashFile } from '../services/trash.js';
 import { pruneVersions, snapshotVersion } from '../services/versioning.js';
 import { adjustUsage } from '../services/quota.js';
@@ -95,12 +97,13 @@ export const fileRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
-  // GET /files/:id/download — decrypt and stream a SERVER-mode file. `?preview=1` is used for
-  // inline previews / grid thumbnails and is NOT audited (so a folder of images doesn't flood the
-  // audit log with one download entry per tile).
-  app.get('/:id/download', async (req, reply) => {
+  // GET /files/:id/download — stream a SERVER (decrypted) or PUBLIC (plaintext) file, with Range
+  // support so videos/music start at once and can seek. `?inline=1` (viewer) or `?preview=1`
+  // (tiles; not audited) display it in the page instead of downloading. A "download" is audited once
+  // (on the request that starts at byte 0), not on every seek.
+  app.get('/:id/download', MEDIA_ROUTE, async (req, reply) => {
     const { id } = req.params as { id: string };
-    const { preview } = req.query as { preview?: string };
+    const { preview, inline } = req.query as { preview?: string; inline?: string };
     const file = await prisma.fileObject.findFirst({
       where: { id, ownerId: req.user!.id, spaceId: null },
     });
@@ -108,21 +111,21 @@ export const fileRoutes: FastifyPluginAsync = async (app) => {
     if (file.encMode === 'ZK') {
       return reply.code(400).send({ error: 'Zero-Knowledge files are fetched via the vault API' });
     }
+    if (preview !== '1' && req.method === 'GET' && startsAtBeginning(req) && !req.headers['if-none-match']) {
+      await audit(req, 'file.download', { target: file.id });
+    }
+    const asInline = preview === '1' || inline === '1';
+    return sendStoredFile(app.ctx, req, reply, file, { disposition: asInline ? 'inline' : 'attachment' });
+  });
 
-    if (preview !== '1') await audit(req, 'file.download', { target: file.id });
-    reply
-      .header('Content-Type', file.mimeType)
-      .header('Content-Length', Number(file.sizeBytes))
-      .header(
-        'Content-Disposition',
-        `attachment; filename="${encodeURIComponent(file.name)}"`,
-      );
-    // PUBLIC files are stored plaintext (Public/Open space); everything else is decrypted.
-    return reply.send(
-      file.encMode === 'PUBLIC'
-        ? app.ctx.storage.createReadStream(file.storageKey)
-        : decryptServerFile(app.ctx, file),
-    );
+  // GET /files/:id/thumb — small cached WebP for image tiles (415 when not an image).
+  app.get('/:id/thumb', MEDIA_ROUTE, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const file = await prisma.fileObject.findFirst({
+      where: { id, ownerId: req.user!.id, spaceId: null, deletedAt: null },
+    });
+    if (!file) return reply.code(404).send({ error: 'File not found' });
+    return sendThumbnail(app.ctx, req, reply, file);
   });
 
   // PATCH /files/:id — rename and/or move a SERVER-mode file.
@@ -179,17 +182,20 @@ export const fileRoutes: FastifyPluginAsync = async (app) => {
   });
 
   // GET /files/:id/versions/:versionId/download — decrypt and stream a past version.
-  app.get('/:id/versions/:versionId/download', async (req, reply) => {
+  app.get('/:id/versions/:versionId/download', MEDIA_ROUTE, async (req, reply) => {
     const { id, versionId } = req.params as { id: string; versionId: string };
     const file = await prisma.fileObject.findFirst({ where: { id, ownerId: req.user!.id, spaceId: null } });
     if (!file) return reply.code(404).send({ error: 'File not found' });
     const version = await prisma.fileVersion.findFirst({ where: { id: versionId, fileId: id } });
     if (!version) return reply.code(404).send({ error: 'Version not found' });
-    reply
-      .header('Content-Type', version.mimeType)
-      .header('Content-Length', Number(version.sizeBytes))
-      .header('Content-Disposition', `attachment; filename="${encodeURIComponent(file.name)}"`);
-    return reply.send(decryptServerFile(app.ctx, version));
+    const { inline } = req.query as { inline?: string };
+    return sendStoredFile(
+      app.ctx,
+      req,
+      reply,
+      { ...version, name: file.name, encMode: 'SERVER' },
+      { disposition: inline === '1' ? 'inline' : 'attachment' },
+    );
   });
 
   // POST /files/:id/versions/:versionId/restore — make a past version current. The current

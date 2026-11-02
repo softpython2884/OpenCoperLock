@@ -195,6 +195,8 @@ model Folder {
   @@index([ownerId])
   @@index([spaceId])
   @@index([deletedAt])
+  // The Drive's folder tree: "all of this owner's personal folders, not in the Trash".
+  @@index([ownerId, spaceId, deletedAt])
 }
 
 model FileObject {
@@ -249,6 +251,9 @@ model FileObject {
   @@index([folderId])
   @@index([spaceId])
   @@index([deletedAt])
+  // Folder listings: "files in this folder of this owner (or space), not in the Trash".
+  @@index([ownerId, folderId, deletedAt])
+  @@index([spaceId, folderId, deletedAt])
 }
 
 // A prior revision of a SERVER-mode file (kept for text-like files). Holds its own

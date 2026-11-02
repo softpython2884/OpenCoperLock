@@ -38,7 +38,9 @@ import {
   type SpaceAccess,
 } from '../services/spaces.js';
 import { storeUserFile, QuotaExhaustedError } from '../services/upload.js';
-import { decryptServerFile } from '../services/download.js';
+import { sendStoredFile, startsAtBeginning } from '../services/stream.js';
+import { sendThumbnail } from '../services/thumbs.js';
+import { MEDIA_ROUTE } from '../lib/media-route.js';
 import { FileTooLargeError, InfectedFileError } from '../services/ingest.js';
 
 export const spaceRoutes: FastifyPluginAsync = async (app) => {
@@ -392,8 +394,26 @@ export const spaceRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
-  // GET /spaces/:id/files/:fileId/download — decrypt and stream (any member).
-  app.get('/:id/files/:fileId/download', async (req, reply) => {
+  // GET /spaces/:id/files/:fileId/download — decrypt and stream (any member), with Range support.
+  // `?inline=1` / `?preview=1` display in-page; a download is audited once (first byte), not per seek.
+  app.get('/:id/files/:fileId/download', MEDIA_ROUTE, async (req, reply) => {
+    const acc = await access(req, reply);
+    if (!acc) return;
+    const { fileId } = req.params as { fileId: string };
+    const { preview, inline } = req.query as { preview?: string; inline?: string };
+    const file = await prisma.fileObject.findFirst({
+      where: { id: fileId, spaceId: acc.space.id, deletedAt: null },
+    });
+    if (!file) return reply.code(404).send({ error: 'File not found' });
+    if (preview !== '1' && req.method === 'GET' && startsAtBeginning(req) && !req.headers['if-none-match']) {
+      await audit(req, 'space.file.download', { target: file.id });
+    }
+    const asInline = preview === '1' || inline === '1';
+    return sendStoredFile(app.ctx, req, reply, file, { disposition: asInline ? 'inline' : 'attachment' });
+  });
+
+  // GET /spaces/:id/files/:fileId/thumb — small cached WebP for image tiles (any member).
+  app.get('/:id/files/:fileId/thumb', MEDIA_ROUTE, async (req, reply) => {
     const acc = await access(req, reply);
     if (!acc) return;
     const { fileId } = req.params as { fileId: string };
@@ -401,12 +421,7 @@ export const spaceRoutes: FastifyPluginAsync = async (app) => {
       where: { id: fileId, spaceId: acc.space.id, deletedAt: null },
     });
     if (!file) return reply.code(404).send({ error: 'File not found' });
-    await audit(req, 'space.file.download', { target: file.id });
-    reply
-      .header('Content-Type', file.mimeType)
-      .header('Content-Length', Number(file.sizeBytes))
-      .header('Content-Disposition', `attachment; filename="${encodeURIComponent(file.name)}"`);
-    return reply.send(decryptServerFile(app.ctx, file));
+    return sendThumbnail(app.ctx, req, reply, file);
   });
 
   // PATCH /spaces/:id/files/:fileId — rename and/or move within the space (editor+).

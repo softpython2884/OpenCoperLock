@@ -12,6 +12,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import type { AppContext } from '../context.js';
 import { prisma } from '../db.js';
 import { purgeExpiredTrashPerUser, trashFile, trashFolder, emptyTrash } from './trash.js';
+import { sweepThumbnails } from './thumbs.js';
 
 export interface ReconcileResult {
   usersChecked: number;
@@ -142,6 +143,7 @@ export async function runMaintenance(ctx: AppContext, log: FastifyBaseLogger) {
   const jobs = await pruneJobs(ctx.env.JOB_RETENTION_DAYS);
   const throttle = await pruneThrottle();
   const inactivityWiped = await enforceInactivityWipe(ctx, log);
+  const thumbsSwept = await sweepThumbnails(ctx).catch(() => 0);
   const summary = {
     trashPurged,
     usersAdjusted: reconcile.usersAdjusted,
@@ -150,6 +152,7 @@ export async function runMaintenance(ctx: AppContext, log: FastifyBaseLogger) {
     jobsPruned: jobs,
     throttlePruned: throttle,
     inactivityWiped,
+    thumbsSwept,
   };
   log.info(summary, 'maintenance pass complete');
   return summary;

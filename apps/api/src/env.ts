@@ -31,6 +31,9 @@ const envSchema = z.object({
   STORAGE_DRIVER: z.enum(['local']).default('local'),
   STORAGE_PATH: z.string().default('/data/storage'),
   QUARANTINE_PATH: z.string().default('/data/quarantine'),
+  // Where generated image thumbnails are cached (encrypted like their source). Defaults to a
+  // `thumbs` folder next to STORAGE_PATH. Safe to wipe: thumbnails are rebuilt on demand.
+  THUMB_CACHE_PATH: z.string().optional(),
 
   DEFAULT_USER_QUOTA_BYTES: z.coerce.number().int().nonnegative().default(10_737_418_240),
   REMOTE_UPLOAD_MAX_BYTES: z.coerce.number().int().positive().default(2_147_483_648),

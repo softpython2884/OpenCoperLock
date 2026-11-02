@@ -8,7 +8,8 @@
  */
 import type { FastifyPluginAsync } from 'fastify';
 import { prisma } from '../db.js';
-import { decryptServerFile } from '../services/download.js';
+import { sendStoredFile } from '../services/stream.js';
+import { MEDIA_ROUTE } from '../lib/media-route.js';
 import { FileTooLargeError, InfectedFileError } from '../services/ingest.js';
 import { storeUserFile, QuotaExhaustedError } from '../services/upload.js';
 import { toPublicFile, toPublicFolder } from '../lib/serialize.js';
@@ -108,7 +109,7 @@ export const apiV1Routes: FastifyPluginAsync = async (app) => {
   });
 
   // GET /files/:id/download — stream a file's decrypted contents.
-  app.get('/files/:id/download', { preHandler: app.tokenAuth('read') }, async (req, reply) => {
+  app.get('/files/:id/download', { ...MEDIA_ROUTE, preHandler: app.tokenAuth('read') }, async (req, reply) => {
     const { id } = req.params as { id: string };
     const file = await prisma.fileObject.findFirst({
       where: { id, ownerId: req.user!.id, spaceId: null, encMode: 'SERVER', deletedAt: null },
@@ -116,10 +117,6 @@ export const apiV1Routes: FastifyPluginAsync = async (app) => {
     if (!file) return reply.code(404).send({ error: 'File not found' });
     if (!folderAllowed(req, file.folderId)) return reply.code(403).send({ error: 'Token is restricted to another folder' });
 
-    reply
-      .header('Content-Type', file.mimeType)
-      .header('Content-Length', Number(file.sizeBytes))
-      .header('Content-Disposition', `attachment; filename="${encodeURIComponent(file.name)}"`);
-    return reply.send(decryptServerFile(app.ctx, file));
+    return sendStoredFile(app.ctx, req, reply, file); // Range-capable (resumable / partial fetches)
   });
 };

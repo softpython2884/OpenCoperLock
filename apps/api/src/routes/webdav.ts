@@ -15,7 +15,8 @@ import type { Readable } from 'node:stream';
 import type { FileObject, Folder } from '@prisma/client';
 import { prisma } from '../db.js';
 import { authenticateToken } from '../services/apiToken.js';
-import { decryptServerFile } from '../services/download.js';
+import { sendStoredFile } from '../services/stream.js';
+import { MEDIA_ROUTE } from '../lib/media-route.js';
 import { storeUserFile, QuotaExhaustedError } from '../services/upload.js';
 import { FileTooLargeError, InfectedFileError } from '../services/ingest.js';
 import { trashFile, trashFolder } from '../services/trash.js';
@@ -229,13 +230,9 @@ export const webdavRoutes: FastifyPluginAsync = async (app) => {
 
     if (method === 'GET' || method === 'HEAD') {
       if (node.type !== 'file') return reply.code(node.type === 'folder' || node.type === 'root' ? 405 : 404).send();
-      reply
-        .header('Content-Type', node.file.mimeType)
-        .header('Content-Length', Number(node.file.sizeBytes))
-        .header('Last-Modified', node.file.createdAt.toUTCString())
-        .header('Accept-Ranges', 'none');
-      if (method === 'HEAD') return reply.send();
-      return reply.send(decryptServerFile(app.ctx, node.file));
+      // Range-capable: a video opened from the mounted drive (VLC, Explorer, Finder) can start and
+      // seek immediately instead of copying the whole file first.
+      return sendStoredFile(app.ctx, req, reply, node.file);
     }
 
     if (method === 'PUT') {
@@ -338,7 +335,7 @@ export const webdavRoutes: FastifyPluginAsync = async (app) => {
     // HEAD is intentionally omitted: Fastify auto-creates a HEAD route from each GET route and
     // reuses this handler (which special-cases method === 'HEAD'). Registering HEAD explicitly
     // would collide with that auto route (FST_ERR_DUPLICATED_ROUTE on boot).
-    app.route({ method: method as never, url: '/', handler: handle });
-    app.route({ method: method as never, url: '/*', handler: handle });
+    app.route({ method: method as never, url: '/', handler: handle, ...MEDIA_ROUTE });
+    app.route({ method: method as never, url: '/*', handler: handle, ...MEDIA_ROUTE });
   }
 };

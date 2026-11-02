@@ -10,7 +10,8 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { PublicShareView } from '@opencoperlock/shared';
 import { prisma } from '../db.js';
 import { decideAccess, isExhausted, isExpired, shareEntries, shareFile } from '../services/share.js';
-import { decryptServerFile } from '../services/download.js';
+import { sendStoredFile, startsAtBeginning } from '../services/stream.js';
+import { MEDIA_ROUTE } from '../lib/media-route.js';
 import { audit } from '../services/audit.js';
 
 export const sharePublicRoutes: FastifyPluginAsync = async (app) => {
@@ -44,7 +45,7 @@ export const sharePublicRoutes: FastifyPluginAsync = async (app) => {
 
   // GET /s/:token/file/:fileId — stream a shared file. `inline=1` previews without
   // counting against the download cap; otherwise it's an attachment and is counted.
-  app.get('/:token/file/:fileId', async (req, reply) => {
+  app.get('/:token/file/:fileId', MEDIA_ROUTE, async (req, reply) => {
     const { token, fileId } = req.params as { token: string; fileId: string };
     const { code, inline } = req.query as { code?: string; inline?: string };
     const isInline = inline === '1';
@@ -65,7 +66,9 @@ export const sharePublicRoutes: FastifyPluginAsync = async (app) => {
     if (!file) return reply.code(404).send({ error: 'File not found' });
     if (file.encMode === 'ZK') return reply.code(400).send({ error: 'Unsupported' });
 
-    if (!isInline) {
+    // Count a download once: on the request that starts at byte 0 (a video's later seek/range
+    // requests, a resumed download or a cache revalidation are not new downloads).
+    if (!isInline && req.method === 'GET' && startsAtBeginning(req) && !req.headers['if-none-match']) {
       // Count the download atomically and respect the cap under concurrency.
       const claimed = await prisma.shareLink.updateMany({
         where: {
@@ -78,11 +81,6 @@ export const sharePublicRoutes: FastifyPluginAsync = async (app) => {
       await audit(req, 'share.download', { actorId: null, target: share.id });
     }
 
-    const disposition = isInline ? 'inline' : 'attachment';
-    reply
-      .header('Content-Type', file.mimeType)
-      .header('Content-Length', Number(file.sizeBytes))
-      .header('Content-Disposition', `${disposition}; filename="${encodeURIComponent(file.name)}"`);
-    return reply.send(decryptServerFile(app.ctx, file));
+    return sendStoredFile(app.ctx, req, reply, file, { disposition: isInline ? 'inline' : 'attachment' });
   });
 };
